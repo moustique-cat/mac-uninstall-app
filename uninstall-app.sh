@@ -13,10 +13,14 @@
 #                                                               also remove "possibly related" items
 #   bash uninstall-app.sh --id com.example.app --name "Some App"
 #                                                               app itself is already gone
+#   bash uninstall-app.sh --restore "$HOME/Uninstalled Apps/Some App 2026-01-31_120000"
+#                                                               put back what --move moved
 #
 # --trash uses the trash command built into macOS 15 and later. If that is
 # missing or fails, it asks Finder instead, and macOS then asks once whether
 # Terminal may control Finder.
+# Run it as your normal user, not with sudo: it asks for admin rights itself
+# when an item needs them.
 # Written for the bash that ships with macOS (3.2). No dependencies.
 
 set -u
@@ -27,6 +31,7 @@ INCLUDE_RELATED=0
 APP=""
 BID=""
 NAME=""
+RESTORE=""
 
 die() { echo "Error: $*" >&2; exit 1; }
 
@@ -39,6 +44,18 @@ set_mode() {
   MODE="$1"
 }
 
+set_app() {
+  [ -z "$APP" ] || die "give one app at a time (got \"$APP\" and \"$1\")"
+  APP="$1"
+}
+
+confirm() {   # $1 = question; true only if the answer is "yes"
+  local answer=""
+  printf '%s' "$1"
+  read -r answer || true
+  [[ "$answer" == "yes" ]]
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --trash) set_mode trash ;;
@@ -46,12 +63,109 @@ while [ $# -gt 0 ]; do
     --include-related) INCLUDE_RELATED=1 ;;
     --id)   [ $# -ge 2 ] || die "--id needs a value"; shift; BID="$1" ;;
     --name) [ $# -ge 2 ] || die "--name needs a value"; shift; NAME="$1" ;;
+    --restore) [ $# -ge 2 ] || die "--restore needs a folder"; shift; RESTORE="$1" ;;
     -h|--help) usage; exit 0 ;;
+    --) shift
+        [ $# -le 1 ] || die "give one app at a time"
+        [ $# -eq 0 ] || set_app "$1"
+        break ;;
     -*) die "unknown option: $1 (try --help)" ;;
-    *)  APP="$1" ;;
+    *)  set_app "$1" ;;
   esac
   shift
 done
+
+[ "$(id -u)" -ne 0 ] \
+  || die "run this as your normal user, not with sudo. It asks for admin rights itself when it needs them."
+
+# -------------------------------------------------------------------- restore
+
+if [ -n "$RESTORE" ]; then
+  [ -z "$MODE$APP$BID$NAME" ] && [ "$INCLUDE_RELATED" -eq 0 ] \
+    || die "--restore takes only the holding folder, no other options"
+  HOLD="${RESTORE%/}"
+  MANIFEST="$HOLD/moved-items.txt"
+  [ -f "$MANIFEST" ] || die "no moved-items.txt in \"$HOLD\". Is this a folder made by --move?"
+
+  ITEMS=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      */../*|*/..) die "unexpected path in $MANIFEST: $line" ;;
+      /*) ITEMS+=("$line") ;;
+    esac
+  done < "$MANIFEST"
+  [ "${#ITEMS[@]}" -gt 0 ] || die "$MANIFEST lists no items"
+
+  echo
+  echo "Items to put back (${#ITEMS[@]}):"
+  for f in "${ITEMS[@]}"; do echo "  $f"; done
+  echo
+  confirm "Put these back where they were? Type yes to continue: " \
+    || { echo "Cancelled. Nothing was changed."; exit 0; }
+
+  restore_one() {   # $1 = original path, $2 = "sudo" or empty; sets MOVE_ERR when it fails
+    local dest="$1" src="$HOLD$1" run=""
+    [ "${2:-}" = "sudo" ] && run="sudo"
+    MOVE_ERR=""
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+      MOVE_ERR="no longer in the holding folder"; return 1
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      MOVE_ERR="something already exists there; left both alone"; return 1
+    fi
+    MOVE_ERR="$($run mkdir -p "$(dirname "$dest")" 2>&1 && $run mv "$src" "$dest" 2>&1)"
+  }
+
+  RESTORED=0
+  ALREADY=0
+  NEED_ADMIN=()
+  FAILED=()
+  for f in "${ITEMS[@]}"; do
+    if [ ! -e "$HOLD$f" ] && [ ! -L "$HOLD$f" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then
+      ALREADY=$((ALREADY + 1))   # put back by an earlier run
+    elif restore_one "$f"; then
+      RESTORED=$((RESTORED + 1))
+    elif [ -e "$HOLD$f" ] && [ ! -e "$f" ]; then
+      NEED_ADMIN+=("$f")
+    else
+      FAILED+=("$f")
+      echo "  Not put back: $f"
+      echo "    $MOVE_ERR"
+    fi
+  done
+
+  if [ "${#NEED_ADMIN[@]}" -gt 0 ]; then
+    echo
+    echo "${#NEED_ADMIN[@]} item(s) need administrator rights to put back:"
+    for f in "${NEED_ADMIN[@]}"; do echo "  $f"; done
+    if confirm "Put these back as administrator (sudo will ask for your Mac password)? Type yes: " \
+        && sudo -v; then
+      for f in "${NEED_ADMIN[@]}"; do
+        if restore_one "$f" sudo; then
+          RESTORED=$((RESTORED + 1))
+        else
+          FAILED+=("$f")
+          echo "  Not put back: $f"
+          printf '%s\n' "${MOVE_ERR:-(no message)}" | sed 's/^/    /'
+        fi
+      done
+    else
+      FAILED+=("${NEED_ADMIN[@]}")
+    fi
+  fi
+
+  echo
+  echo "Put back $RESTORED item(s)."
+  [ "$ALREADY" -eq 0 ] || echo "$ALREADY item(s) were already back in place."
+  if [ "${#FAILED[@]}" -gt 0 ]; then
+    echo "Still in the holding folder (${#FAILED[@]}):"
+    for f in "${FAILED[@]}"; do echo "  $HOLD$f"; done
+    exit 1
+  fi
+  echo "Log out and back in (or restart) so any restored background helpers start again."
+  echo "The holding folder now holds only empty folders and the list; you can trash it."
+  exit 0
+fi
 
 [ -n "$APP" ] || [ -n "$BID" ] || { usage; exit 2; }
 
@@ -85,11 +199,18 @@ case "$BID" in
   com.apple.*) die "refusing to remove Apple's own apps ($BID)" ;;
 esac
 
+# A two-part identifier such as com.example is often a developer prefix
+# (a mistyped --id) rather than one app, so names that only start with it
+# are listed as possibly related instead of as belonging to the app.
+SHORT_BID=""
+case "$BID" in *.*.*) ;; *) SHORT_BID=1 ;; esac
+
 # Name matching is only used when the name is long enough to be distinctive.
 NAME_OK=""
 [ "${#NAME}" -ge 3 ] && NAME_OK=1
 
 # Developer prefix, e.g. com.cleverfiles from com.cleverfiles.DiskDrill.
+# Prefixes that many unrelated apps share go one level deeper, or not at all.
 VENDOR=""
 IFS='.' read -r p1 p2 p3 p4 <<EOF
 $BID
@@ -97,7 +218,7 @@ EOF
 if [ -n "${p3:-}" ]; then
   VENDOR="$p1.$p2"
   case "$VENDOR" in
-    com.github|io.github|org.github|net.sourceforge|com.gitlab|io.gitlab)
+    com.github|io.github|org.github|net.sourceforge|com.gitlab|io.gitlab|com.electron|com.todesktop)
       if [ -n "${p4:-}" ]; then VENDOR="$p1.$p2.$p3"; else VENDOR=""; fi ;;
   esac
 fi
@@ -107,9 +228,20 @@ fi
 FOUND=()
 RELATED=()
 UNREADABLE=()
+PKG_IDS=()
+RECEIPTS="/private/var/db/receipts"
 
-scan_dir() {   # $1 = folder, $2 = "name" if matching by app name is allowed here
-  local dir="$1" mode="${2:-}" entry base
+note_pkg() {   # remember an installer package ID from a receipt file name
+  local id="$1" p
+  id="${id%.bom}"; id="${id%.plist}"
+  if [ "${#PKG_IDS[@]}" -gt 0 ]; then
+    for p in "${PKG_IDS[@]}"; do [ "$p" = "$id" ] && return 0; done
+  fi
+  PKG_IDS+=("$id")
+}
+
+scan_dir() {   # $1 = folder, $2 = "name" or "reports" to also match by app name
+  local dir="$1" mode="${2:-}" entry base kind
   [ -d "$dir" ] || return 0
   if ! ls "$dir" >/dev/null 2>&1; then
     UNREADABLE+=("$dir")
@@ -118,17 +250,30 @@ scan_dir() {   # $1 = folder, $2 = "name" if matching by app name is allowed her
   for entry in "$dir"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     base="${entry##*/}"
-    if [[ "$base" == "$BID" || "$base" == "$BID".* || "$base" == *."$BID" || "$base" == *."$BID".* ]]; then
-      FOUND+=("$entry")
+    kind=""
+    if [[ "$base" == "$BID" || "$base" == *."$BID" ]]; then
+      kind=found
+    elif [[ "$base" == "$BID".* || "$base" == *."$BID".* ]]; then
+      if [ -z "$SHORT_BID" ] || [[ "$base" == "$BID".plist || "$base" == "$BID".savedState ]]; then
+        kind=found
+      else
+        kind=related
+      fi
     elif [ "$mode" = "name" ] && [ -n "$NAME_OK" ] && [[ "$base" == "$NAME" || "$base" == "$NAME".* ]]; then
-      FOUND+=("$entry")
+      kind=found
     elif [ "$mode" = "reports" ] && [ -n "$NAME_OK" ] && [[ "$base" == "$NAME"[_-]20[0-9][0-9]-* ]]; then
-      FOUND+=("$entry")
+      kind=found
     elif [[ "$base" == *"$BID"* ]]; then
-      RELATED+=("$entry")
+      kind=related
     elif [ -n "$VENDOR" ] && [[ "$base" == "$VENDOR".* || "$base" == *."$VENDOR".* ]]; then
-      RELATED+=("$entry")
+      kind=related
     fi
+    case "$kind" in
+      found)   FOUND+=("$entry") ;;
+      related) RELATED+=("$entry") ;;
+      *) continue ;;
+    esac
+    [ "$dir" = "$RECEIPTS" ] && note_pkg "$base"
   done
 }
 
@@ -143,25 +288,33 @@ scan_dir "$L/Containers"
 scan_dir "$L/Group Containers"
 scan_dir "$L/Cookies"
 scan_dir "$L/HTTPStorages"
+scan_dir "$L/Internet Plug-Ins" name
 scan_dir "$L/LaunchAgents"
 scan_dir "$L/Logs" name
 scan_dir "$L/Logs/DiagnosticReports" reports
 scan_dir "$L/PreferencePanes" name
 scan_dir "$L/Preferences"
 scan_dir "$L/Preferences/ByHost"
+scan_dir "$L/QuickLook" name
 scan_dir "$L/Saved Application State"
+scan_dir "$L/Services" name
+scan_dir "$L/Spotlight" name
 scan_dir "$L/WebKit"
 
 scan_dir "/Library/Application Support" name
 scan_dir "/Library/Caches" name
 scan_dir "/Library/Extensions"
+scan_dir "/Library/Internet Plug-Ins" name
 scan_dir "/Library/LaunchAgents"
 scan_dir "/Library/LaunchDaemons"
 scan_dir "/Library/Logs" name
 scan_dir "/Library/Logs/DiagnosticReports" reports
+scan_dir "/Library/PreferencePanes" name
 scan_dir "/Library/Preferences"
 scan_dir "/Library/PrivilegedHelperTools"
-scan_dir "/private/var/db/receipts"
+scan_dir "/Library/QuickLook" name
+scan_dir "/Library/Spotlight" name
+scan_dir "$RECEIPTS"
 
 for key in DARWIN_USER_CACHE_DIR DARWIN_USER_TEMP_DIR; do
   d="$(getconf "$key" 2>/dev/null || true)"
@@ -170,10 +323,24 @@ done
 
 # -------------------------------------------------------------------- report
 
-show() {   # print one path with its size
-  local size
-  size="$(du -sh "$1" 2>/dev/null | cut -f1)"
-  printf '  %6s  %s\n' "${size:--}" "$1"
+human_size() {   # $1 = size in KB
+  awk -v k="$1" 'BEGIN {
+    if (k < 1024) printf "%dK", k
+    else if (k < 1048576) printf "%.1fM", k / 1024
+    else printf "%.1fG", k / 1048576
+  }'
+}
+
+SHOW_KB=0
+show() {   # print one path with its size; leaves the size in KB in SHOW_KB
+  local kb
+  kb="$(du -sk "$1" 2>/dev/null | cut -f1)"
+  SHOW_KB="${kb:-0}"
+  if [ -n "$kb" ]; then
+    printf '  %6s  %s\n' "$(human_size "$kb")" "$1"
+  else
+    printf '  %6s  %s\n' "-" "$1"
+  fi
 }
 
 echo
@@ -181,17 +348,20 @@ echo "App name:          ${NAME:-(not given)}"
 echo "Bundle identifier: $BID"
 echo
 
+FOUND_KB=0
+RELATED_KB=0
+
 if [ "${#FOUND[@]}" -eq 0 ]; then
   echo "Found nothing that clearly belongs to this app."
 else
   echo "Belongs to this app (${#FOUND[@]}):"
-  for f in "${FOUND[@]}"; do show "$f"; done
+  for f in "${FOUND[@]}"; do show "$f"; FOUND_KB=$((FOUND_KB + SHOW_KB)); done
 fi
 
 if [ "${#RELATED[@]}" -gt 0 ]; then
   echo
   echo "Possibly related - same developer or a similar identifier (${#RELATED[@]}):"
-  for f in "${RELATED[@]}"; do show "$f"; done
+  for f in "${RELATED[@]}"; do show "$f"; RELATED_KB=$((RELATED_KB + SHOW_KB)); done
   if [ "$INCLUDE_RELATED" -eq 0 ]; then
     echo "  (left alone unless you add --include-related; check these are not another app's)"
   fi
@@ -203,14 +373,26 @@ if [ "${#UNREADABLE[@]}" -gt 0 ]; then
   for f in "${UNREADABLE[@]}"; do echo "          $f"; done
 fi
 
+if [ "${#PKG_IDS[@]}" -gt 0 ]; then
+  echo
+  echo "Installed with an installer package, which may have put files in other places"
+  echo "too (for example /usr/local). To see the list, run this before removing anything:"
+  for p in "${PKG_IDS[@]}"; do echo "          pkgutil --files $p"; done
+fi
+
 TO_MOVE=()
+TOTAL_KB=$FOUND_KB
 [ "${#FOUND[@]}" -gt 0 ] && TO_MOVE=("${FOUND[@]}")
 if [ "$INCLUDE_RELATED" -eq 1 ] && [ "${#RELATED[@]}" -gt 0 ]; then
   TO_MOVE+=("${RELATED[@]}")
+  TOTAL_KB=$((TOTAL_KB + RELATED_KB))
 fi
 
 echo
 if [ -z "$MODE" ]; then
+  if [ "${#TO_MOVE[@]}" -gt 0 ]; then
+    echo "Would remove ${#TO_MOVE[@]} item(s), about $(human_size "$TOTAL_KB")."
+  fi
   echo "Dry run: nothing was changed. Add --trash to send the items listed above"
   echo "to the Trash, or --move to put them in a holding folder instead."
   exit 0
@@ -219,7 +401,15 @@ fi
 
 # -------------------------------------------------------------------- helpers
 
-if [ -n "$APP" ] && pgrep -f "$APP/Contents/" >/dev/null 2>&1; then
+app_running() {   # is any process running from inside the app bundle?
+  local pattern
+  # pgrep takes a regular expression: escape the path so characters such as
+  # + ( ) in an app's name are matched literally.
+  pattern="$(printf '%s' "$APP/Contents/" | sed 's/[][\\.*^$+?(){}|]/\\&/g')"
+  pgrep -f "$pattern" >/dev/null 2>&1
+}
+
+if [ -n "$APP" ] && app_running; then
   die "$NAME is still running. Quit it first, then run this again."
 fi
 
@@ -278,9 +468,9 @@ if [ "$MODE" = "trash" ]; then
   [ -x /usr/bin/trash ] || command -v osascript >/dev/null 2>&1 \
     || die "--trash needs macOS (neither /usr/bin/trash nor osascript found)"
 
-  printf 'Move %d item(s) to the Trash? Type yes to continue: ' "${#TO_MOVE[@]}"
-  read -r answer
-  [[ "$answer" == "yes" ]] || { echo "Cancelled. Nothing was changed."; exit 0; }
+  confirm "$(printf 'Move %d item(s), about %s, to the Trash? Type yes to continue: ' \
+      "${#TO_MOVE[@]}" "$(human_size "$TOTAL_KB")")" \
+    || { echo "Cancelled. Nothing was changed."; exit 0; }
 
   stop_agents
 
@@ -317,17 +507,19 @@ if [ "$MODE" = "trash" ]; then
   if [ "$TRASHED" -gt 0 ]; then
     next_steps "Open the Trash to check the items, then empty it."
   fi
+  [ "${#FAILED[@]}" -eq 0 ] || exit 1
   exit 0
 fi
 
 # ------------------------------------------------------ move (holding folder)
 
 SAFE_NAME="$(printf '%s' "${NAME:-$BID}" | tr '/:' '--')"
-HOLD="$HOME/Uninstalled Apps/$SAFE_NAME $(date +%Y-%m-%d_%H%M%S)"
+HOLD_ROOT="$HOME/Uninstalled Apps"
+HOLD="$HOLD_ROOT/$SAFE_NAME $(date +%Y-%m-%d_%H%M%S)"
 
-printf 'Move %d item(s) to "%s"? Type yes to continue: ' "${#TO_MOVE[@]}" "$HOLD"
-read -r answer
-[[ "$answer" == "yes" ]] || { echo "Cancelled. Nothing was changed."; exit 0; }
+confirm "$(printf 'Move %d item(s), about %s, to "%s"? Type yes to continue: ' \
+    "${#TO_MOVE[@]}" "$(human_size "$TOTAL_KB")" "$HOLD")" \
+  || { echo "Cancelled. Nothing was changed."; exit 0; }
 
 mkdir -p "$HOLD" || die "could not create $HOLD"
 MANIFEST="$HOLD/moved-items.txt"
@@ -336,16 +528,18 @@ echo "Original locations of the items in this folder:" > "$MANIFEST"
 stop_agents
 
 NEED_ADMIN=()
+NEED_ADMIN_ERR=()
 MOVED=0
 
-move_one() {   # $1 = path, $2 = "sudo" or empty
-  local src="$1" dest="$HOLD$1"
-  mkdir -p "$(dirname "$dest")" || return 1
-  if [ "${2:-}" = "sudo" ]; then
-    sudo mv "$src" "$dest" 2>/dev/null
-  else
-    mv "$src" "$dest" 2>/dev/null
-  fi
+move_one() {   # $1 = path, $2 = "sudo" or empty; sets MOVE_ERR when it fails
+  local src="$1" dest="$HOLD$1" parent run=""
+  [ "${2:-}" = "sudo" ] && run="sudo"
+  parent="$(dirname "$dest")"
+  MOVE_ERR=""
+  mkdir -p "$parent" || { MOVE_ERR="could not create $parent"; return 1; }
+  MOVE_ERR="$($run mv "$src" "$dest" 2>&1)" && return 0
+  rmdir -p "$parent" 2>/dev/null   # leave no empty folders behind for items that stayed
+  return 1
 }
 
 for f in "${TO_MOVE[@]}"; do
@@ -354,6 +548,7 @@ for f in "${TO_MOVE[@]}"; do
     MOVED=$((MOVED + 1))
   else
     NEED_ADMIN+=("$f")
+    NEED_ADMIN_ERR+=("${MOVE_ERR:-(no message)}")
   fi
 done
 
@@ -361,10 +556,14 @@ FAILED=()
 if [ "${#NEED_ADMIN[@]}" -gt 0 ]; then
   echo
   echo "${#NEED_ADMIN[@]} item(s) could not be moved with your normal rights:"
-  for f in "${NEED_ADMIN[@]}"; do echo "  $f"; done
-  printf 'Retry these as administrator (sudo will ask for your Mac password)? Type yes: '
-  read -r answer
-  if [[ "$answer" == "yes" ]]; then
+  i=0
+  while [ "$i" -lt "${#NEED_ADMIN[@]}" ]; do
+    echo "  ${NEED_ADMIN[$i]}"
+    printf '%s\n' "${NEED_ADMIN_ERR[$i]}" | sed 's/^/    /'
+    i=$((i + 1))
+  done
+  if confirm "Retry these as administrator (sudo will ask for your Mac password)? Type yes: " \
+      && sudo -v; then
     for f in "${NEED_ADMIN[@]}"; do
       case "$f" in
         /Library/LaunchDaemons/*.plist)
@@ -375,6 +574,8 @@ if [ "${#NEED_ADMIN[@]}" -gt 0 ]; then
         MOVED=$((MOVED + 1))
       else
         FAILED+=("$f")
+        echo "  Could not move: $f"
+        printf '%s\n' "${MOVE_ERR:-(no message)}" | sed 's/^/    /'
       fi
     done
   else
@@ -383,8 +584,15 @@ if [ "${#NEED_ADMIN[@]}" -gt 0 ]; then
 fi
 
 echo
-echo "Moved $MOVED item(s) to:"
-echo "  $HOLD"
+if [ "$MOVED" -eq 0 ]; then
+  # Take away the empty holding folder this run made; it holds nothing but the list.
+  rm -f "$MANIFEST"
+  rmdir "$HOLD" "$HOLD_ROOT" 2>/dev/null
+  echo "Moved nothing."
+else
+  echo "Moved $MOVED item(s) to:"
+  echo "  $HOLD"
+fi
 
 if [ "${#FAILED[@]}" -gt 0 ]; then
   echo
@@ -393,4 +601,10 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
   echo "You can drag these to the Trash in Finder (Go > Go to Folder, paste the path)."
 fi
 
-next_steps "Check the holding folder, then drag it to the Trash when you are satisfied."
+if [ "$MOVED" -gt 0 ]; then
+  next_steps "Check the holding folder, then drag it to the Trash when you are satisfied.
+    To undo instead, run:
+        bash \"$0\" --restore \"$HOLD\""
+fi
+[ "${#FAILED[@]}" -eq 0 ] || exit 1
+exit 0
