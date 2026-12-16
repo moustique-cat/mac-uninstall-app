@@ -3,18 +3,20 @@
 # them in a way you can undo.
 #
 # Nothing is deleted permanently. Depending on the option, items go to the
-# Trash (through Finder) or into a holding folder in your home directory.
+# Trash or into a holding folder in your home directory.
 #
 # Usage:
 #   bash uninstall-app.sh "/Applications/Some App.app"          list only (dry run)
-#   bash uninstall-app.sh --trash "/Applications/Some App.app"  ask Finder to move items to the Trash
+#   bash uninstall-app.sh --trash "/Applications/Some App.app"  move items to the Trash
 #   bash uninstall-app.sh --move "/Applications/Some App.app"   move items to ~/Uninstalled Apps instead
 #   bash uninstall-app.sh --trash --include-related "/Applications/Some App.app"
 #                                                               also remove "possibly related" items
 #   bash uninstall-app.sh --id com.example.app --name "Some App"
 #                                                               app itself is already gone
 #
-# --trash makes macOS ask once whether Terminal may control Finder.
+# --trash uses the trash command built into macOS 15 and later. If that is
+# missing or fails, it asks Finder instead, and macOS then asks once whether
+# Terminal may control Finder.
 # Written for the bash that ships with macOS (3.2). No dependencies.
 
 set -u
@@ -248,19 +250,35 @@ EOF
 
 # ------------------------------------------------------------- trash (Finder)
 
-trash_one() {   # ask Finder to move one item to the Trash
-  osascript \
-    -e 'on run argv' \
-    -e 'set target to (POSIX file (item 1 of argv)) as alias' \
-    -e 'tell application "Finder" to delete target' \
-    -e 'end run' \
-    "$1"
+trash_one() {   # move one item to the Trash; error text goes to stderr
+  local out
+  # macOS 15 and later ship a trash command. Try it first: it needs no Finder permission.
+  if [ -x /usr/bin/trash ]; then
+    if out="$(/usr/bin/trash "$1" 2>&1)"; then
+      return 0
+    fi
+    echo "trash command: ${out:-failed with no message}" >&2
+  fi
+  # Otherwise, or if that failed, ask Finder to do it.
+  if command -v osascript >/dev/null 2>&1; then
+    if out="$(osascript \
+        -e 'on run argv' \
+        -e 'set target to (POSIX file (item 1 of argv)) as alias' \
+        -e 'tell application "Finder" to delete target' \
+        -e 'end run' \
+        "$1" 2>&1)"; then
+      return 0
+    fi
+    echo "Finder: ${out:-failed with no message}" >&2
+  fi
+  return 1
 }
 
 if [ "$MODE" = "trash" ]; then
-  command -v osascript >/dev/null 2>&1 || die "--trash needs macOS (osascript not found)"
+  [ -x /usr/bin/trash ] || command -v osascript >/dev/null 2>&1 \
+    || die "--trash needs macOS (neither /usr/bin/trash nor osascript found)"
 
-  printf 'Ask Finder to move %d item(s) to the Trash? Type yes to continue: ' "${#TO_MOVE[@]}"
+  printf 'Move %d item(s) to the Trash? Type yes to continue: ' "${#TO_MOVE[@]}"
   read -r answer
   [[ "$answer" == "yes" ]] || { echo "Cancelled. Nothing was changed."; exit 0; }
 
@@ -276,7 +294,7 @@ if [ "$MODE" = "trash" ]; then
       FAILED+=("$f")
       case "$err" in *-1743*) DENIED=1 ;; esac
       echo "  Could not trash: $f"
-      echo "    Finder/osascript said: ${err:-(no message)}"
+      printf '%s\n' "${err:-(no message)}" | sed 's/^/    /'
     fi
   done
 
@@ -297,7 +315,7 @@ if [ "$MODE" = "trash" ]; then
   fi
 
   if [ "$TRASHED" -gt 0 ]; then
-    next_steps "Open the Trash to check the items (Put Back restores one), then empty it."
+    next_steps "Open the Trash to check the items, then empty it."
   fi
   exit 0
 fi
