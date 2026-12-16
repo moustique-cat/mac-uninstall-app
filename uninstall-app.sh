@@ -275,6 +275,8 @@ if [ "$MODE" = "trash" ]; then
     else
       FAILED+=("$f")
       case "$err" in *-1743*) DENIED=1 ;; esac
+      echo "  Could not trash: $f"
+      echo "    Finder/osascript said: ${err:-(no message)}"
     fi
   done
 
@@ -283,7 +285,7 @@ if [ "$MODE" = "trash" ]; then
 
   if [ "${#FAILED[@]}" -gt 0 ]; then
     echo
-    echo "Still in place:"
+    echo "Still in place (${#FAILED[@]}):"
     for f in "${FAILED[@]}"; do echo "  $f"; done
     if [ "$DENIED" -eq 1 ]; then
       echo "Terminal is not allowed to control Finder. Turn it on in System Settings >"
@@ -294,7 +296,9 @@ if [ "$MODE" = "trash" ]; then
     fi
   fi
 
-  next_steps "Open the Trash to check the items (Put Back restores one), then empty it."
+  if [ "$TRASHED" -gt 0 ]; then
+    next_steps "Open the Trash to check the items (Put Back restores one), then empty it."
+  fi
   exit 0
 fi
 
