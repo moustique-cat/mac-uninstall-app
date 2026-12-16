@@ -1,25 +1,26 @@
 #!/bin/bash
-# uninstall-app.sh - find a Mac app's leftover files and, if you ask, move them
-# into a holding folder in your home directory.
+# uninstall-app.sh - find a Mac app's leftover files and, if you ask, remove
+# them in a way you can undo.
 #
-# It never deletes anything. You look through the holding folder, then put it
-# in the Trash yourself. To undo, move an item back to its original path
-# (the holding folder keeps the same folder structure).
+# Nothing is deleted permanently. Depending on the option, items go to the
+# Trash (through Finder) or into a holding folder in your home directory.
 #
 # Usage:
-#   bash uninstall-app.sh "/Applications/Some App.app"         list only (dry run)
-#   bash uninstall-app.sh --move "/Applications/Some App.app"  move what was found
-#   bash uninstall-app.sh --move --include-related "/Applications/Some App.app"
-#                                                              also move "possibly related" items
+#   bash uninstall-app.sh "/Applications/Some App.app"          list only (dry run)
+#   bash uninstall-app.sh --trash "/Applications/Some App.app"  ask Finder to move items to the Trash
+#   bash uninstall-app.sh --move "/Applications/Some App.app"   move items to ~/Uninstalled Apps instead
+#   bash uninstall-app.sh --trash --include-related "/Applications/Some App.app"
+#                                                               also remove "possibly related" items
 #   bash uninstall-app.sh --id com.example.app --name "Some App"
-#                                                              app itself is already gone
+#                                                               app itself is already gone
 #
+# --trash makes macOS ask once whether Terminal may control Finder.
 # Written for the bash that ships with macOS (3.2). No dependencies.
 
 set -u
 shopt -s nocasematch
 
-MOVE=0
+MODE=""            # "", "trash" or "move"
 INCLUDE_RELATED=0
 APP=""
 BID=""
@@ -27,13 +28,19 @@ NAME=""
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+usage() {   # print the comment block at the top of this file
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
+
+set_mode() {
+  [ -z "$MODE" ] || [ "$MODE" = "$1" ] || die "use either --trash or --move, not both"
+  MODE="$1"
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --move) MOVE=1 ;;
+    --trash) set_mode trash ;;
+    --move)  set_mode move ;;
     --include-related) INCLUDE_RELATED=1 ;;
     --id)   [ $# -ge 2 ] || die "--id needs a value"; shift; BID="$1" ;;
     --name) [ $# -ge 2 ] || die "--name needs a value"; shift; NAME="$1" ;;
@@ -201,17 +208,97 @@ if [ "$INCLUDE_RELATED" -eq 1 ] && [ "${#RELATED[@]}" -gt 0 ]; then
 fi
 
 echo
-if [ "$MOVE" -eq 0 ]; then
-  echo "Dry run: nothing was changed. Add --move to move the items listed above."
+if [ -z "$MODE" ]; then
+  echo "Dry run: nothing was changed. Add --trash to send the items listed above"
+  echo "to the Trash, or --move to put them in a holding folder instead."
   exit 0
 fi
-[ "${#TO_MOVE[@]}" -gt 0 ] || { echo "Nothing to move."; exit 0; }
+[ "${#TO_MOVE[@]}" -gt 0 ] || { echo "Nothing to remove."; exit 0; }
 
-# ---------------------------------------------------------------------- move
+# -------------------------------------------------------------------- helpers
 
 if [ -n "$APP" ] && pgrep -f "$APP/Contents/" >/dev/null 2>&1; then
   die "$NAME is still running. Quit it first, then run this again."
 fi
+
+stop_agents() {   # stop the app's per-user background helpers before removing their launch files
+  local f
+  command -v launchctl >/dev/null 2>&1 || return 0
+  for f in "${TO_MOVE[@]}"; do
+    case "$f" in
+      "$HOME"/Library/LaunchAgents/*.plist|/Library/LaunchAgents/*.plist)
+        launchctl bootout "gui/$(id -u)" "$f" >/dev/null 2>&1 || true ;;
+    esac
+  done
+}
+
+next_steps() {   # $1 = first line of advice, specific to the mode
+  cat <<EOF
+
+Next steps:
+  - $1
+  - Restart the Mac so any helper that was still loaded stops.
+  - Optional: clear the app's privacy permissions with
+        tccutil reset All $BID
+  - If the app installed a system extension, check with
+        systemextensionsctl list
+    Those are removed by macOS itself, not by moving files.
+EOF
+}
+
+# ------------------------------------------------------------- trash (Finder)
+
+trash_one() {   # ask Finder to move one item to the Trash
+  osascript \
+    -e 'on run argv' \
+    -e 'set target to (POSIX file (item 1 of argv)) as alias' \
+    -e 'tell application "Finder" to delete target' \
+    -e 'end run' \
+    "$1"
+}
+
+if [ "$MODE" = "trash" ]; then
+  command -v osascript >/dev/null 2>&1 || die "--trash needs macOS (osascript not found)"
+
+  printf 'Ask Finder to move %d item(s) to the Trash? Type yes to continue: ' "${#TO_MOVE[@]}"
+  read -r answer
+  [[ "$answer" == "yes" ]] || { echo "Cancelled. Nothing was changed."; exit 0; }
+
+  stop_agents
+
+  TRASHED=0
+  FAILED=()
+  DENIED=0
+  for f in "${TO_MOVE[@]}"; do
+    if err="$(trash_one "$f" 2>&1 >/dev/null)"; then
+      TRASHED=$((TRASHED + 1))
+    else
+      FAILED+=("$f")
+      case "$err" in *-1743*) DENIED=1 ;; esac
+    fi
+  done
+
+  echo
+  echo "Sent $TRASHED item(s) to the Trash."
+
+  if [ "${#FAILED[@]}" -gt 0 ]; then
+    echo
+    echo "Still in place:"
+    for f in "${FAILED[@]}"; do echo "  $f"; done
+    if [ "$DENIED" -eq 1 ]; then
+      echo "Terminal is not allowed to control Finder. Turn it on in System Settings >"
+      echo "Privacy & Security > Automation > Terminal > Finder, then run this again."
+    else
+      echo "You can drag these to the Trash in Finder (Go > Go to Folder, paste the path),"
+      echo "or run this again with --move."
+    fi
+  fi
+
+  next_steps "Open the Trash to check the items (Put Back restores one), then empty it."
+  exit 0
+fi
+
+# ------------------------------------------------------ move (holding folder)
 
 SAFE_NAME="$(printf '%s' "${NAME:-$BID}" | tr '/:' '--')"
 HOLD="$HOME/Uninstalled Apps/$SAFE_NAME $(date +%Y-%m-%d_%H%M%S)"
@@ -224,15 +311,7 @@ mkdir -p "$HOLD" || die "could not create $HOLD"
 MANIFEST="$HOLD/moved-items.txt"
 echo "Original locations of the items in this folder:" > "$MANIFEST"
 
-# Stop background helpers before moving their launch files.
-if command -v launchctl >/dev/null 2>&1; then
-  for f in "${TO_MOVE[@]}"; do
-    case "$f" in
-      "$HOME"/Library/LaunchAgents/*.plist|/Library/LaunchAgents/*.plist)
-        launchctl bootout "gui/$(id -u)" "$f" >/dev/null 2>&1 || true ;;
-    esac
-  done
-fi
+stop_agents
 
 NEED_ADMIN=()
 MOVED=0
@@ -292,14 +371,4 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
   echo "You can drag these to the Trash in Finder (Go > Go to Folder, paste the path)."
 fi
 
-cat <<EOF
-
-Next steps:
-  - Check the holding folder, then drag it to the Trash when you are satisfied.
-  - Restart the Mac so any helper that was still loaded stops.
-  - Optional: clear the app's privacy permissions with
-        tccutil reset All $BID
-  - If the app installed a system extension, check with
-        systemextensionsctl list
-    Those are removed by macOS itself, not by moving files.
-EOF
+next_steps "Check the holding folder, then drag it to the Trash when you are satisfied."

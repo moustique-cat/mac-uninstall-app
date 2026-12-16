@@ -1,21 +1,24 @@
 # mac-uninstall-app
 
-A small bash script that finds a Mac app's leftover files and, if asked, moves them to a holding folder. It never deletes anything.
+A small bash script that finds a Mac app's leftover files and, if asked, sends them to the Trash or to a holding folder. It never deletes anything permanently.
 
 ## Usage
 
 ```
-bash uninstall-app.sh "/Applications/Some App.app"          # list only (dry run)
-bash uninstall-app.sh --move "/Applications/Some App.app"   # move what was found
-bash uninstall-app.sh --move --include-related "/Applications/Some App.app"
+bash uninstall-app.sh "/Applications/Some App.app"           # list only (dry run)
+bash uninstall-app.sh --trash "/Applications/Some App.app"   # ask Finder to move items to the Trash
+bash uninstall-app.sh --move "/Applications/Some App.app"    # move items to a holding folder instead
+bash uninstall-app.sh --trash --include-related "/Applications/Some App.app"
 bash uninstall-app.sh --id com.example.app --name "Some App"   # app already deleted
 ```
 
-Moved items go to `~/Uninstalled Apps/<app> <timestamp>/`, keeping their original folder structure, with a `moved-items.txt` list. Review the folder, then trash it yourself.
+- `--trash` asks Finder to do the trashing, so macOS asks once whether Terminal may control Finder. Items can be restored with Put Back.
+- `--move` puts items in `~/Uninstalled Apps/<app> <timestamp>/`, keeping their original folder structure, with a `moved-items.txt` list. Review the folder, then trash it yourself.
 
 ## Limits
 
 - Matching is by bundle identifier and app name, so files stored under an unrelated name are missed.
-- macOS may block Terminal from moving some items (other apps' containers, the app itself). The script lists them so you can remove them in Finder.
+- macOS may block some items from being moved (other apps' containers, the app itself). The script lists them so you can remove them in Finder.
+- Folders that macOS privacy protection hides from Terminal (for example `~/Library/Cookies`) are reported but not searched.
 - System extensions are not removed by moving files.
-- The matching and move logic was tested against a mock Library folder on Linux; the macOS-specific steps have not been verified on a Mac. Do a dry run first.
+- The dry run has been run on a real Mac. `--move` was tested only against a mock Library folder on Linux, and `--trash` only with a stand-in for Finder, so treat both as unverified on macOS.
