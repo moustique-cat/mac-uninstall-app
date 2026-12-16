@@ -6,15 +6,22 @@
 # Trash or into a holding folder in your home directory.
 #
 # Usage:
-#   bash uninstall-app.sh "/Applications/Some App.app"          list only (dry run)
-#   bash uninstall-app.sh --trash "/Applications/Some App.app"  move items to the Trash
-#   bash uninstall-app.sh --move "/Applications/Some App.app"   move items to ~/Uninstalled Apps instead
-#   bash uninstall-app.sh --trash --include-related "/Applications/Some App.app"
-#                                                               also remove "possibly related" items
-#   bash uninstall-app.sh --id com.example.app --name "Some App"
-#                                                               app itself is already gone
-#   bash uninstall-app.sh --restore "$HOME/Uninstalled Apps/Some App 2026-01-31_120000"
-#                                                               put back what --move moved
+#   bash uninstall-app.sh "/Applications/Some App.app"
+#       Lists what it found, then asks what to do: send it to the Trash, move
+#       it to a holding folder, or quit. Nothing changes until you say yes.
+#
+# Options:
+#   --trash             send the items to the Trash (skips the first question)
+#   --move              move them to ~/Uninstalled Apps instead, easy to undo
+#   -n, --dry-run       only list what was found; ask nothing, change nothing
+#   -y, --yes           answer yes to "Move N items?" and to retrying as admin
+#   --include-related   also remove "possibly related" items without asking
+#   --id ID --name NAME the app itself is already gone: give its bundle ID
+#   --restore FOLDER    put back what --move put in FOLDER
+#   -h, --help          show this help
+#
+# Questions take y or n (or the whole word); Return picks the default, shown
+# in capitals, which is always the choice that changes nothing.
 #
 # --trash uses the trash command built into macOS 15 and later. If that is
 # missing or fails, it asks Finder instead, and macOS then asks once whether
@@ -32,6 +39,12 @@ APP=""
 BID=""
 NAME=""
 RESTORE=""
+DRY_RUN=""
+ASSUME_YES=""
+
+# Questions about what to remove are only asked when someone is at the keyboard.
+INTERACTIVE=""
+[ -t 0 ] && INTERACTIVE=1
 
 die() { echo "Error: $*" >&2; exit 1; }
 
@@ -49,18 +62,52 @@ set_app() {
   APP="$1"
 }
 
-confirm() {   # $1 = question; true only if the answer is "yes"
-  local answer=""
-  printf '%s' "$1"
-  read -r answer || true
-  [[ "$answer" == "yes" ]]
+REPLY_KEY=""
+ask() {   # $1 = question, $2 = answers as "key:word ...", $3 = default key; sets REPLY_KEY
+  local answer pair keys
+  while :; do
+    printf '%s ' "$1"
+    answer=""
+    if ! read -r answer && [ -z "$answer" ]; then
+      echo                      # no more input: take the default, which changes nothing
+      REPLY_KEY="$3"
+      return 0
+    fi
+    if [ -z "$answer" ]; then
+      REPLY_KEY="$3"
+      return 0
+    fi
+    keys=""
+    for pair in $2; do
+      if [[ "$answer" == "${pair%%:*}" || "$answer" == "${pair#*:}" ]]; then
+        REPLY_KEY="${pair%%:*}"
+        return 0
+      fi
+      keys="$keys${keys:+, }${pair%%:*}"
+    done
+    echo "  Please answer one of: $keys (or press Return for the default)."
+  done
 }
+
+ask_yn() {   # $1 = question; true for yes. The default is no.
+  ask "$1 [y/N]" "y:yes n:no" n
+  [ "$REPLY_KEY" = y ]
+}
+
+confirm() {   # like ask_yn, but --yes answers it
+  [ -n "$ASSUME_YES" ] && return 0
+  ask_yn "$1"
+}
+
+cancel() { echo "Cancelled. Nothing was changed."; exit 0; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --trash) set_mode trash ;;
     --move)  set_mode move ;;
     --include-related) INCLUDE_RELATED=1 ;;
+    -n|--dry-run) DRY_RUN=1 ;;
+    -y|--yes) ASSUME_YES=1 ;;
     --id)   [ $# -ge 2 ] || die "--id needs a value"; shift; BID="$1" ;;
     --name) [ $# -ge 2 ] || die "--name needs a value"; shift; NAME="$1" ;;
     --restore) [ $# -ge 2 ] || die "--restore needs a folder"; shift; RESTORE="$1" ;;
@@ -75,14 +122,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+[ -z "$DRY_RUN" ] || [ -z "$MODE" ] || die "--dry-run changes nothing, so it can't go with --$MODE"
+
 [ "$(id -u)" -ne 0 ] \
   || die "run this as your normal user, not with sudo. It asks for admin rights itself when it needs them."
 
 # -------------------------------------------------------------------- restore
 
 if [ -n "$RESTORE" ]; then
-  [ -z "$MODE$APP$BID$NAME" ] && [ "$INCLUDE_RELATED" -eq 0 ] \
-    || die "--restore takes only the holding folder, no other options"
+  [ -z "$MODE$APP$BID$NAME$DRY_RUN" ] && [ "$INCLUDE_RELATED" -eq 0 ] \
+    || die "--restore takes only the holding folder (and --yes), no other options"
   HOLD="${RESTORE%/}"
   MANIFEST="$HOLD/moved-items.txt"
   [ -f "$MANIFEST" ] || die "no moved-items.txt in \"$HOLD\". Is this a folder made by --move?"
@@ -100,8 +149,7 @@ if [ -n "$RESTORE" ]; then
   echo "Items to put back (${#ITEMS[@]}):"
   for f in "${ITEMS[@]}"; do echo "  $f"; done
   echo
-  confirm "Put these back where they were? Type yes to continue: " \
-    || { echo "Cancelled. Nothing was changed."; exit 0; }
+  confirm "Put these back where they were?" || cancel
 
   restore_one() {   # $1 = original path, $2 = "sudo" or empty; sets MOVE_ERR when it fails
     local dest="$1" src="$HOLD$1" run=""
@@ -138,7 +186,7 @@ if [ -n "$RESTORE" ]; then
     echo
     echo "${#NEED_ADMIN[@]} item(s) need administrator rights to put back:"
     for f in "${NEED_ADMIN[@]}"; do echo "  $f"; done
-    if confirm "Put these back as administrator (sudo will ask for your Mac password)? Type yes: " \
+    if confirm "Put these back as administrator (sudo will ask for your Mac password)?" \
         && sudo -v; then
       for f in "${NEED_ADMIN[@]}"; do
         if restore_one "$f" sudo; then
@@ -348,21 +396,32 @@ echo "App name:          ${NAME:-(not given)}"
 echo "Bundle identifier: $BID"
 echo
 
-FOUND_KB=0
-RELATED_KB=0
+# Every item found, in the order shown, with its size, whether it is only
+# "possibly related" (1) and whether it is currently picked for removal (1).
+ALL=()
+ALL_KB=()
+ALL_REL=()
+SELECTED=()
+add_item() {   # $1 = path, $2 = related (0/1), $3 = selected (0/1); size from SHOW_KB
+  ALL+=("$1"); ALL_KB+=("$SHOW_KB"); ALL_REL+=("$2"); SELECTED+=("$3")
+}
 
 if [ "${#FOUND[@]}" -eq 0 ]; then
   echo "Found nothing that clearly belongs to this app."
 else
   echo "Belongs to this app (${#FOUND[@]}):"
-  for f in "${FOUND[@]}"; do show "$f"; FOUND_KB=$((FOUND_KB + SHOW_KB)); done
+  for f in "${FOUND[@]}"; do show "$f"; add_item "$f" 0 1; done
 fi
 
 if [ "${#RELATED[@]}" -gt 0 ]; then
   echo
   echo "Possibly related - same developer or a similar identifier (${#RELATED[@]}):"
-  for f in "${RELATED[@]}"; do show "$f"; RELATED_KB=$((RELATED_KB + SHOW_KB)); done
-  if [ "$INCLUDE_RELATED" -eq 0 ]; then
+  for f in "${RELATED[@]}"; do show "$f"; add_item "$f" 1 "$INCLUDE_RELATED"; done
+  if [ "$INCLUDE_RELATED" -eq 1 ]; then
+    echo "  (these go too, because you gave --include-related)"
+  elif [ -n "$INTERACTIVE" ] && [ -z "$DRY_RUN" ]; then
+    echo "  (you will be asked about these; check they are not another app's)"
+  else
     echo "  (left alone unless you add --include-related; check these are not another app's)"
   fi
 fi
@@ -381,23 +440,31 @@ if [ "${#PKG_IDS[@]}" -gt 0 ]; then
 fi
 
 TO_MOVE=()
-TOTAL_KB=$FOUND_KB
-[ "${#FOUND[@]}" -gt 0 ] && TO_MOVE=("${FOUND[@]}")
-if [ "$INCLUDE_RELATED" -eq 1 ] && [ "${#RELATED[@]}" -gt 0 ]; then
-  TO_MOVE+=("${RELATED[@]}")
-  TOTAL_KB=$((TOTAL_KB + RELATED_KB))
-fi
+TOTAL_KB=0
+collect() {   # fill TO_MOVE and TOTAL_KB from the items picked in SELECTED
+  local i=0
+  TO_MOVE=()
+  TOTAL_KB=0
+  while [ "$i" -lt "${#ALL[@]}" ]; do
+    if [ "${SELECTED[$i]}" = 1 ]; then
+      TO_MOVE+=("${ALL[$i]}")
+      TOTAL_KB=$((TOTAL_KB + ${ALL_KB[$i]}))
+    fi
+    i=$((i + 1))
+  done
+}
+collect
 
 echo
-if [ -z "$MODE" ]; then
+if [ -n "$DRY_RUN" ] || { [ -z "$MODE" ] && [ -z "$INTERACTIVE" ]; }; then
   if [ "${#TO_MOVE[@]}" -gt 0 ]; then
     echo "Would remove ${#TO_MOVE[@]} item(s), about $(human_size "$TOTAL_KB")."
   fi
-  echo "Dry run: nothing was changed. Add --trash to send the items listed above"
-  echo "to the Trash, or --move to put them in a holding folder instead."
+  echo "Dry run: nothing was changed. To remove these, run this again in Terminal"
+  echo "without --dry-run and answer its questions, or add --trash or --move."
   exit 0
 fi
-[ "${#TO_MOVE[@]}" -gt 0 ] || { echo "Nothing to remove."; exit 0; }
+[ "${#ALL[@]}" -gt 0 ] || { echo "Nothing to remove."; exit 0; }
 
 # -------------------------------------------------------------------- helpers
 
@@ -411,6 +478,99 @@ app_running() {   # is any process running from inside the app bundle?
 
 if [ -n "$APP" ] && app_running; then
   die "$NAME is still running. Quit it first, then run this again."
+fi
+
+review() {   # $1 = "related" or "picked": ask about each such item, one at a time
+  local i=0 n=0 count=0 rest="" which="$1"
+  in_review() {
+    if [ "$which" = related ]; then [ "${ALL_REL[$1]}" = 1 ]; else [ "${SELECTED[$1]}" = 1 ]; fi
+  }
+  while [ "$i" -lt "${#ALL[@]}" ]; do in_review "$i" && count=$((count + 1)); i=$((i + 1)); done
+  echo
+  echo "For each item: y = remove it, n = keep it, a = remove it and all the rest,"
+  echo "s = keep it and skip the rest, q = quit without changing anything."
+  i=0
+  while [ "$i" -lt "${#ALL[@]}" ]; do
+    if in_review "$i"; then
+      n=$((n + 1))
+      if [ -n "$rest" ]; then
+        SELECTED[i]=$rest
+      else
+        echo
+        printf '  %6s  %s\n' "$(human_size "${ALL_KB[$i]}")" "${ALL[$i]}"
+        ask "  Remove this one? ($n of $count) [y/N/a/s/q]" "y:yes n:no a:all s:skip q:quit" n
+        case "$REPLY_KEY" in
+          y) SELECTED[i]=1 ;;
+          n) SELECTED[i]=0 ;;
+          a) SELECTED[i]=1; rest=1 ;;
+          s) SELECTED[i]=0; rest=0 ;;
+          q) cancel ;;
+        esac
+      fi
+    fi
+    i=$((i + 1))
+  done
+}
+
+# ------------------------------------------------------------------ questions
+
+if [ -z "$MODE" ]; then
+  echo "What would you like to do?"
+  echo "  t  send the items to the Trash"
+  echo "  m  move them to a holding folder in your home folder (easy to undo)"
+  echo "  q  quit; nothing is changed"
+  ask "Choose [t/m/Q]" "t:trash m:move q:quit" q
+  case "$REPLY_KEY" in
+    t) MODE=trash ;;
+    m) MODE=move ;;
+    *) cancel ;;
+  esac
+fi
+
+if [ "$MODE" = "trash" ]; then
+  [ -x /usr/bin/trash ] || command -v osascript >/dev/null 2>&1 \
+    || die "the Trash needs macOS (neither /usr/bin/trash nor osascript found)"
+fi
+
+related_count=0
+for r in "${ALL_REL[@]}"; do [ "$r" = 1 ] && related_count=$((related_count + 1)); done
+if [ "$INCLUDE_RELATED" -eq 0 ] && [ "$related_count" -gt 0 ] && [ -n "$INTERACTIVE" ]; then
+  echo
+  ask "Also remove the $related_count possibly related item(s)? [y]es, [N]o, [r]eview each one" \
+    "y:yes n:no r:review" n
+  case "$REPLY_KEY" in
+    y) i=0; while [ "$i" -lt "${#ALL[@]}" ]; do
+         [ "${ALL_REL[$i]}" = 1 ] && SELECTED[i]=1
+         i=$((i + 1))
+       done ;;
+    r) review related ;;
+  esac
+fi
+
+collect
+[ "${#TO_MOVE[@]}" -gt 0 ] || { echo "Nothing picked. Nothing was changed."; exit 0; }
+
+if [ "$MODE" = "move" ]; then
+  SAFE_NAME="$(printf '%s' "${NAME:-$BID}" | tr '/:' '--')"
+  HOLD_ROOT="$HOME/Uninstalled Apps"
+  HOLD="$HOLD_ROOT/$SAFE_NAME $(date +%Y-%m-%d_%H%M%S)"
+  WHERE="to \"$HOLD\""
+else
+  WHERE="to the Trash"
+fi
+
+if [ -z "$ASSUME_YES" ]; then
+  echo
+  ask "Move ${#TO_MOVE[@]} item(s), about $(human_size "$TOTAL_KB"), $WHERE? [y]es, [N]o, [r]eview each one" \
+    "y:yes n:no r:review" n
+  case "$REPLY_KEY" in
+    n) cancel ;;
+    r) review picked
+       collect
+       [ "${#TO_MOVE[@]}" -gt 0 ] || { echo "Nothing picked. Nothing was changed."; exit 0; }
+       echo
+       ask_yn "Move these ${#TO_MOVE[@]} item(s), about $(human_size "$TOTAL_KB"), $WHERE?" || cancel ;;
+  esac
 fi
 
 stop_agents() {   # stop the app's per-user background helpers before removing their launch files
@@ -465,13 +625,6 @@ trash_one() {   # move one item to the Trash; error text goes to stderr
 }
 
 if [ "$MODE" = "trash" ]; then
-  [ -x /usr/bin/trash ] || command -v osascript >/dev/null 2>&1 \
-    || die "--trash needs macOS (neither /usr/bin/trash nor osascript found)"
-
-  confirm "$(printf 'Move %d item(s), about %s, to the Trash? Type yes to continue: ' \
-      "${#TO_MOVE[@]}" "$(human_size "$TOTAL_KB")")" \
-    || { echo "Cancelled. Nothing was changed."; exit 0; }
-
   stop_agents
 
   TRASHED=0
@@ -512,14 +665,6 @@ if [ "$MODE" = "trash" ]; then
 fi
 
 # ------------------------------------------------------ move (holding folder)
-
-SAFE_NAME="$(printf '%s' "${NAME:-$BID}" | tr '/:' '--')"
-HOLD_ROOT="$HOME/Uninstalled Apps"
-HOLD="$HOLD_ROOT/$SAFE_NAME $(date +%Y-%m-%d_%H%M%S)"
-
-confirm "$(printf 'Move %d item(s), about %s, to "%s"? Type yes to continue: ' \
-    "${#TO_MOVE[@]}" "$(human_size "$TOTAL_KB")" "$HOLD")" \
-  || { echo "Cancelled. Nothing was changed."; exit 0; }
 
 mkdir -p "$HOLD" || die "could not create $HOLD"
 MANIFEST="$HOLD/moved-items.txt"
@@ -562,7 +707,7 @@ if [ "${#NEED_ADMIN[@]}" -gt 0 ]; then
     printf '%s\n' "${NEED_ADMIN_ERR[$i]}" | sed 's/^/    /'
     i=$((i + 1))
   done
-  if confirm "Retry these as administrator (sudo will ask for your Mac password)? Type yes: " \
+  if confirm "Retry these as administrator (sudo will ask for your Mac password)?" \
       && sudo -v; then
     for f in "${NEED_ADMIN[@]}"; do
       case "$f" in
